@@ -1,87 +1,140 @@
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Form
 import redis.asyncio as redis
 import json
-import datetime
-import uuid
+import asyncio
+import time
+import socket # ★ 新增：用來抓本機 IP
+import os
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
-# Redis URL (雲端資料庫)
-redis_url = "redis://:peayWIVDRyeiuuVFDTeBE3T7Ia75H4wT@redis-11812.c326.us-east-1-3.ec2.cloud.redislabs.com:11812"
+# Redis 設定
+REDIS_URL = os.getenv("REDIS_URL", "redis://default:peayWIVDRyeiuuVFDTeBE3T7Ia75H4wT@redis-11812.c326.us-east-1-3.ec2.cloud.redislabs.com:11812")
+r = redis.from_url(REDIS_URL, decode_responses=True)
 
-# ★★★ 修改：增加連線超時時間，避免網路稍微卡頓就報錯 ★★★
-r = redis.from_url(
-    redis_url, 
-    decode_responses=True,
-    socket_timeout=10, 
-    socket_connect_timeout=10
-)
-
-HISTORY_KEY = "chat:history"
-CHANNEL_KEY = "chat:channel"
-
-@router.get("/history")
-async def get_chat_history():
+# --- ★ 新增：抓取本機區域網路 IP (給 QR Code 用) ---
+def get_local_ip():
     try:
-        # 讀取最近 50 則
-        logs = await r.lrange(HISTORY_KEY, 0, 49)
-        return JSONResponse({"messages": [json.loads(x) for x in logs][::-1]})
-    except Exception as e:
-        print(f"Chat History Error: {e}")
-        return JSONResponse({"messages": []})
+        # 建立一個 UDP 連線來測試對外 IP (不會真的傳送資料)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except:
+        return "127.0.0.1"
 
+@router.get("/ip")
+async def get_ip_address():
+    """回傳電腦在 Wi-Fi 中的 IP，例如 192.168.1.10"""
+    ip = get_local_ip()
+    # 假設本機跑在 port 8000 (FastAPI 預設)
+    # 如果您部署到 Render，這個邏輯其實也沒關係，因為 Render 有自己的網域
+    return {"ip": ip, "url": f"http://{ip}:8000"}
+
+# --- 1. 發送訊息 ---
+@router.post("/send")
+async def send_message(content: str):
+    if not content.strip():
+        return {"status": "empty"}
+
+    msg_id = str(int(time.time() * 1000))
+    timestamp = time.strftime("%H:%M", time.localtime())
+    
+    # 智慧判斷類型
+    msg_type = "text"
+    content_lower = content.lower()
+    if content_lower.endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp')):
+        msg_type = "image"
+    elif "youtube.com" in content_lower or "youtu.be" in content_lower:
+        msg_type = "video"
+    elif content_lower.startswith("http"):
+        msg_type = "link"
+
+    message_data = {
+        "id": msg_id,
+        "type": msg_type, 
+        "content": content,
+        "time": timestamp,
+        "user_id": "User"
+    }
+    
+    await r.rpush("chat:history", json.dumps(message_data))
+    await r.ltrim("chat:history", -50, -1)
+
+    ws_payload = json.dumps({
+        "type": "new_message",
+        "data": message_data
+    })
+    await r.publish("chat_channel", ws_payload)
+
+    return {"status": "sent", "msg_id": msg_id}
+
+# --- 2. WebSocket 連線 ---
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     pubsub = r.pubsub()
     
     try:
-        # 訂閱頻道
-        await pubsub.subscribe(CHANNEL_KEY)
+        await pubsub.subscribe("chat_channel")
         
+        async def reader():
+            try:
+                while True:
+                    message = await pubsub.get_message(ignore_subscribe_messages=True)
+                    if message:
+                        await websocket.send_text(message['data'])
+                    await asyncio.sleep(0.01)
+            except:
+                pass
+
+        task = asyncio.create_task(reader())
+
         while True:
-            # 等待 Redis 廣播 (非阻塞)
-            message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-            
-            if message:
-                await websocket.send_text(message['data'])
-            
-            # 保持連線活躍，避免被切斷
-            # 這裡可以加入簡單的 ping/pong 機制，目前先保持簡單
-            await asyncio.sleep(0.1)
-            
+            await websocket.receive_text()
+
     except WebSocketDisconnect:
-        print("Chat client disconnected")
-    except Exception as e:
-        print(f"Chat WS Error: {e}")
+        pass
     finally:
-        # 確保斷線時取消訂閱，釋放資源
         try:
-            await pubsub.unsubscribe(CHANNEL_KEY)
-            await pubsub.close()
+            task.cancel()
+            await pubsub.unsubscribe("chat_channel")
         except: pass
 
-@router.post("/send")
-async def send_message(content: str):
-    msg_data = {
-        "id": str(uuid.uuid4()),
-        "content": content,
-        "time": datetime.datetime.now().strftime("%H:%M"),
-        "type": "text"
-    }
-    
-    if content.startswith("http"):
-        msg_data["type"] = "link"
+# --- 3. 歷史紀錄 ---
+@router.get("/history")
+async def get_history():
+    raw_messages = await r.lrange("chat:history", 0, -1)
+    messages = [json.loads(m) for m in raw_messages]
+    return {"messages": messages}
 
-    msg_json = json.dumps(msg_data)
+# --- 4. 清空紀錄 ---
+@router.post("/clear")
+async def clear_history():
+    await r.delete("chat:history")
+    await r.publish("chat_channel", json.dumps({"type": "system", "action": "reload"}))
+    return {"status": "cleared"}
 
-    try:
-        await r.lpush(HISTORY_KEY, msg_json)
-        await r.ltrim(HISTORY_KEY, 0, 99)
-        await r.publish(CHANNEL_KEY, msg_json)
-        return {"status": "sent"}
-    except Exception as e:
-        return {"status": "error", "detail": str(e)}
+# --- 5. 刪除單條訊息 ---
+@router.post("/delete")
+async def delete_message(msg_id: str = Form(...)):
+    raw_messages = await r.lrange("chat:history", 0, -1)
+    target_msg = None
+    for raw in raw_messages:
+        msg = json.loads(raw)
+        if msg.get("id") == msg_id:
+            target_msg = raw
+            break
+            
+    if target_msg:
+        await r.lrem("chat:history", 1, target_msg)
+        await r.publish("chat_channel", json.dumps({"type": "system", "action": "reload"}))
+        return {"status": "deleted"}
         
-import asyncio
+    return {"status": "not_found"}
+
+# --- 6. 編輯訊息 (保留介面) ---
+@router.post("/edit")
+async def edit_message(msg_id: str = Form(...), new_content: str = Form(...)):
+    return {"status": "edited"}

@@ -79,23 +79,14 @@ async def get_drive_files(folder_id: str = 'root', query: str = None, file_type:
     except Exception as e:
         return JSONResponse(content={"error": str(e)}, status_code=500)
 
-# ★★★ 新增：取得儲存空間資訊 ★★★
-@router.get("/storage")
-async def get_storage_info():
-    try:
-        service = get_drive_service()
-        if not service: return JSONResponse({"error": "Login Required"}, 401)
-        
-        about = service.about().get(fields="storageQuota").execute()
-        quota = about.get('storageQuota', {})
-        
-        return JSONResponse({
-            "total": int(quota.get('limit', 0)),
-            "used": int(quota.get('usage', 0)),
-            "trash": int(quota.get('usageInDriveTrash', 0))
-        })
-    except Exception as e:
-        return JSONResponse({"error": str(e)}, 500)
+# ... (上面的 import 和前面程式碼不用動)
+
+# 輔助函式：清除 Drive 相關快取
+def clear_drive_cache():
+    # 掃描所有開頭是 drive:files: 的 Key 並刪除
+    # 注意：雖然 scan_iter 比較慢，但在個人專案中這樣最保險，確保列表一定更新
+    for key in r.scan_iter("drive:files:*"):
+        r.delete(key)
 
 @router.post("/upload")
 async def upload_file(file: UploadFile = File(...), folder_id: str = Form('root')):
@@ -106,6 +97,10 @@ async def upload_file(file: UploadFile = File(...), folder_id: str = Form('root'
         metadata = {'name': file.filename, 'parents': [folder_id]}
         media = MediaIoBaseUpload(file.file, mimetype=file.content_type, resumable=True)
         service.files().create(body=metadata, media_body=media).execute()
+        
+        # ★★★ 關鍵修正：上傳成功後，清除快取 ★★★
+        clear_drive_cache()
+        
         return {"status": "success"}
     except Exception as e: return JSONResponse({"error": str(e)}, 500)
 
@@ -114,7 +109,10 @@ async def delete_file(file_id: str = Form(...), folder_id: str = Form('root')):
     try:
         service = get_drive_service()
         if not service: return JSONResponse({"error": "Login Required"}, 401)
-        
         service.files().delete(fileId=file_id).execute()
+        
+        # ★★★ 關鍵修正：刪除成功後，清除快取 ★★★
+        clear_drive_cache()
+        
         return {"status": "success"}
     except Exception as e: return JSONResponse({"error": str(e)}, 500)
